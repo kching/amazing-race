@@ -1,0 +1,21 @@
+export { RaceEngine } from "./engine";
+export type {
+  Participant,
+  RaceConfig,
+  RacePhase,
+  RaceState,
+  TickOutcome,
+} from "./engine";
+export { orderByInitiative, rollDistance, rollInitiative } from "./rolls";
+export {
+  createMathRng,
+  createScriptedRng,
+  createSeededRng,
+  type Rng,
+} from "./rng";
+
+// Comically short track: tortoises barely shuffle. With maxStepDistance 0.8
+// (avg step 0.4) the race lasts ~10 ticks ≈ 9–10 s at TICK_SECONDS 0.9.
+export const DEFAULT_TRACK_LENGTH = 4;
+export const DEFAULT_MAX_STEP_DISTANCE = 0.8;
+export const TICK_SECONDS = 0.9;

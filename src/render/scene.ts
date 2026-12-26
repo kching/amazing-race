@@ -1,0 +1,419 @@
+/**
+ * Imperative Three.js scene for the tortoise race. No React state
+ * subscriptions inside the requestAnimationFrame loop (invariant #4):
+ * the UI pushes snapshots via `syncState`, and the loop only interpolates
+ * mesh positions between ticks.
+ */
+
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import type { RaceState } from "../sim/engine";
+import type { Participant } from "../sim/engine";
+
+// Comically short track visuals are tiny; keep constants module-level.
+const FOG_NEAR = 70;
+const FOG_FAR = 240;
+// Ground deliberately oversized so its edges always sit well beyond the fog
+// far plane (with maxDistance 120 the camera can never get close enough to
+// see an edge before fog swallows it).
+const GROUND_SIZE = 2000;
+
+export const TORTOISE_PALETTE = [
+  0xe74c3c, 0x3498db, 0x2ecc71, 0xf1c40f, 0x9b59b6, 0xe67e22, 0x1abc9c,
+  0xfd79a8,
+] as const;
+
+export interface TortoiseViewOptions {
+  container: HTMLElement;
+  trackLength: number;
+}
+
+// Tuned for the comically short 4 m track: snug lanes and smallish cubes.
+const LANE_WIDTH = 1.6;
+const TORTOISE_SIZE = 0.5;
+const TORTOISE_HEIGHT = 0.35;
+
+interface TortoiseVisual {
+  mesh: THREE.Mesh<THREE.BoxGeometry, THREE.MeshLambertMaterial>;
+  /** Distance rendered last frame (interpolation source). */
+  renderedDistance: number;
+  /** Target distance from the latest simulation snapshot. */
+  targetDistance: number;
+}
+
+export class TortoiseRaceScene {
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private controls: OrbitControls;
+  private tortoises = new Map<string, TortoiseVisual>();
+  private disposables: Array<{ dispose(): void }> = [];
+  private rafId: number | null = null;
+  private disposed = false;
+  private resizeObserver: ResizeObserver;
+  private state: RaceState | null = null;
+  private trackLengthValue: number;
+  private scratch = new THREE.Vector3();
+  private scratchOffset = new THREE.Vector3();
+  private scratchSpherical = new THREE.Spherical();
+  private pressedKeys = new Set<string>();
+  private lastFrameTime = performance.now();
+  private handleKeyDown = (event: KeyboardEvent): void => this.setKey(event, true);
+  private handleKeyUp = (event: KeyboardEvent): void => this.setKey(event, false);
+  private handleBlur = (): void => this.pressedKeys.clear();
+
+  constructor(options: TortoiseViewOptions) {
+    const { container, trackLength } = options;
+    this.trackLengthValue = trackLength;
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x87ceeb);
+    // Fog band hides everything past FAR_HIDE, including the ground tile's
+    // far edge, so no seam ever shows against the sky.
+    this.scene.fog = new THREE.Fog(0x87ceeb, FOG_NEAR, FOG_FAR);
+
+    this.camera = new THREE.PerspectiveCamera(50, 1, 0.1, 500);
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.maxPolarAngle = Math.PI / 2 - 0.05;
+    // Pure orbital rig: drag rotates around the target, wheel zooms.
+    // No panning — the pivot stays on the track so the camera always orbits it.
+    this.controls.enablePan = false;
+    this.controls.minDistance = 4;
+    this.controls.maxDistance = 120;
+
+    this.buildEnvironment();
+
+    this.resizeObserver = new ResizeObserver(() => this.handleResize(container));
+    this.resizeObserver.observe(container);
+    // Size the canvas before framing so the camera sees the real aspect.
+    this.handleResize(container);
+    this.resetCamera();
+
+    window.addEventListener("keydown", this.handleKeyDown);
+    window.addEventListener("keyup", this.handleKeyUp);
+    window.addEventListener("blur", this.handleBlur);
+
+    const loop = (): void => {
+      if (this.disposed) return;
+      this.rafId = requestAnimationFrame(loop);
+      this.frame();
+    };
+    this.rafId = requestAnimationFrame(loop);
+  }
+
+  /** Push the latest race snapshot; meshes interpolate toward targets next frames. */
+  syncState(state: RaceState): void {
+    this.state = state;
+    this.ensureTortoiseMeshes(state.participants);
+    for (const participant of state.participants) {
+      const visual = this.tortoises.get(participant.id);
+      if (!visual) continue;
+      visual.targetDistance = state.distances.get(participant.id) ?? 0;
+    }
+  }
+
+  focusOnWinner(): void {
+    if (!this.state?.winnerId) return;
+    const visual = this.tortoises.get(this.state.winnerId);
+    if (!visual) return;
+    this.controls.target.copy(
+      this.scratch.set(
+        this.distanceToX(visual.renderedDistance),
+        TORTOISE_HEIGHT / 2,
+        visual.mesh.position.z,
+      ),
+    );
+  }
+
+  resetCamera(): void {
+    // Frame the entire track: fit a bounding sphere around the course into
+    // whichever field of view is tighter (vertical or horizontal).
+    const halfTrack = this.trackLengthValue / 2;
+    const halfWidth = halfTrack + 3; // start posts & finish band
+    const halfDepth = LANE_WIDTH * 4 + 2;
+    const radius = Math.sqrt(halfWidth * halfWidth + halfDepth * halfDepth + 4);
+
+    const vFov = THREE.MathUtils.degToRad(this.camera.fov);
+    const hFov =
+      2 *
+      Math.atan(
+        Math.tan(vFov / 2) *
+          Math.max(this.camera.aspect, Number.EPSILON),
+      );
+    const minFov = Math.min(vFov, hFov);
+    const distance = (radius / Math.sin(minFov / 2)) * 1.1; // 10% breathing room
+
+    // Elevated ~35° looking at the track center from the side.
+    const elevation = THREE.MathUtils.degToRad(35);
+    this.camera.position.set(
+      0,
+      Math.sin(elevation) * distance + 1,
+      Math.cos(elevation) * distance,
+    );
+    this.controls.target.set(0, 1, 0);
+    this.controls.update();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    this.resizeObserver.disconnect();
+    window.removeEventListener("keydown", this.handleKeyDown);
+    window.removeEventListener("keyup", this.handleKeyUp);
+    window.removeEventListener("blur", this.handleBlur);
+    this.controls.dispose();
+
+    for (const disposable of this.disposables) disposable.dispose();
+    this.disposables = [];
+
+    this.scene.traverse((object) => {
+      if (object instanceof THREE.Mesh) {
+        object.geometry.dispose();
+        const material = object.material;
+        if (Array.isArray(material)) {
+          for (const m of material) m.dispose();
+        } else {
+          material.dispose();
+        }
+      }
+    });
+    this.scene.clear();
+    this.renderer.dispose();
+    this.renderer.forceContextLoss();
+    this.renderer.domElement.remove();
+  }
+
+  // --- internals -------------------------------------------------------
+
+  private static readonly PAN_KEYS = new Set([
+    "w", "a", "s", "d",
+    "arrowup", "arrowleft", "arrowdown", "arrowright",
+  ]);
+
+  /** Track WASD state without hijacking typing in form fields. */
+  private setKey(event: KeyboardEvent, down: boolean): void {
+    const key = event.key.toLowerCase();
+    if (!TortoiseRaceScene.PAN_KEYS.has(key)) return;
+    const target = event.target;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLElement && target.isContentEditable)
+    ) {
+      return;
+    }
+    if (down) this.pressedKeys.add(key);
+    else this.pressedKeys.delete(key);
+  }
+
+  /**
+   * Orbital keyboard control: A/D swing azimuth around the pivot, W/S change
+   * elevation. The camera always looks at controls.target — it never pivots
+   * in place or translates.
+   */
+  private applyKeyboardOrbit(deltaSeconds: number): void {
+    if (this.pressedKeys.size === 0) return;
+
+    let azimuthDelta = 0;
+    let polarDelta = 0;
+    if (this.pressedKeys.has("a") || this.pressedKeys.has("arrowleft")) azimuthDelta += 1;
+    if (this.pressedKeys.has("d") || this.pressedKeys.has("arrowright")) azimuthDelta -= 1;
+    if (this.pressedKeys.has("w") || this.pressedKeys.has("arrowup")) polarDelta -= 1;
+    if (this.pressedKeys.has("s") || this.pressedKeys.has("arrowdown")) polarDelta += 1;
+    if (azimuthDelta === 0 && polarDelta === 0) return;
+
+    const azimuthSpeed = 1.6; // rad/s
+    const polarSpeed = 1.0; // rad/s
+
+    this.scratchOffset.copy(this.camera.position).sub(this.controls.target);
+    this.scratchSpherical.setFromVector3(this.scratchOffset);
+    this.scratchSpherical.theta += azimuthDelta * azimuthSpeed * deltaSeconds;
+    this.scratchSpherical.phi = THREE.MathUtils.clamp(
+      this.scratchSpherical.phi + polarDelta * polarSpeed * deltaSeconds,
+      0.1,
+      Math.PI / 2 - 0.05,
+    );
+    this.scratchOffset.setFromSpherical(this.scratchSpherical);
+    this.camera.position.copy(this.controls.target).add(this.scratchOffset);
+    this.camera.lookAt(this.controls.target);
+  }
+
+  private distanceToX(distance: number): number {
+    // Start line at x = -trackLength/2, finish at +trackLength/2:
+    // cubes spawn on the left and race to the right.
+    return -this.trackLengthValue / 2 + distance;
+  }
+
+  private handleResize(container: HTMLElement): void {
+    const width = container.clientWidth || 1;
+    const height = container.clientHeight || 1;
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    // updateStyle=true keeps the canvas CSS-sized to its container even at
+    // devicePixelRatio > 1.
+    this.renderer.setSize(width, height);
+    this.renderer.domElement.style.display = "block";
+  }
+
+  private buildEnvironment(): void {
+    const trackLength = this.trackLengthValue;
+
+    const groundGeometry = new THREE.PlaneGeometry(GROUND_SIZE, GROUND_SIZE);
+    const groundMaterial = new THREE.MeshLambertMaterial({ color: 0x7ec850 });
+    const ground = new THREE.Mesh(groundGeometry, groundMaterial);
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    this.scene.add(ground);
+    this.disposables.push(groundGeometry, groundMaterial);
+
+    // Track surface
+    const trackGeometry = new THREE.PlaneGeometry(trackLength + 8, LANE_WIDTH * 8 + 4);
+    const trackMaterial = new THREE.MeshLambertMaterial({ color: 0xd9a066 });
+    const track = new THREE.Mesh(trackGeometry, trackMaterial);
+    track.rotation.x = -Math.PI / 2;
+    track.position.y = 0.01;
+    track.receiveShadow = true;
+    this.scene.add(track);
+    this.disposables.push(trackGeometry, trackMaterial);
+
+    // Lane stripes
+    const stripeGeometry = new THREE.PlaneGeometry(trackLength + 8, 0.12);
+    const stripeMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    this.disposables.push(stripeGeometry, stripeMaterial);
+    for (let i = 0; i <= 8; i += 1) {
+      const stripe = new THREE.Mesh(stripeGeometry, stripeMaterial);
+      stripe.rotation.x = -Math.PI / 2;
+      stripe.position.set(0, 0.02, (i - 4) * LANE_WIDTH);
+      this.scene.add(stripe);
+    }
+
+    // Finish line: checkered band across the track end
+    const finishGroup = new THREE.Group();
+    const tile = 0.25;
+    const rows = Math.ceil((LANE_WIDTH * 8 + 4) / tile);
+    const whiteGeometry = new THREE.PlaneGeometry(tile, tile);
+    const blackGeometry = new THREE.PlaneGeometry(tile, tile);
+    const whiteMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const blackMaterial = new THREE.MeshBasicMaterial({ color: 0x111111 });
+    this.disposables.push(
+      whiteGeometry,
+      blackGeometry,
+      whiteMaterial,
+      blackMaterial,
+    );
+    for (let row = 0; row < rows; row += 1) {
+      for (let col = 0; col < 2; col += 1) {
+        const geometry = (row + col) % 2 === 0 ? whiteGeometry : blackGeometry;
+        const material = (row + col) % 2 === 0 ? whiteMaterial : blackMaterial;
+        const cell = new THREE.Mesh(geometry, material);
+        cell.rotation.x = -Math.PI / 2;
+        cell.position.set(
+          this.trackLengthValue / 2 + col * tile - tile / 2,
+          0.03,
+          -(rows * tile) / 2 + row * tile + tile / 2,
+        );
+        finishGroup.add(cell);
+      }
+    }
+    this.scene.add(finishGroup);
+
+    // Start banner posts
+    const postGeometry = new THREE.CylinderGeometry(0.15, 0.15, 4, 8);
+    const postMaterial = new THREE.MeshLambertMaterial({ color: 0x8b5a2b });
+    this.disposables.push(postGeometry, postMaterial);
+    for (const z of [-(LANE_WIDTH * 4 + 2), LANE_WIDTH * 4 + 2]) {
+      const post = new THREE.Mesh(postGeometry, postMaterial);
+      post.position.set(-this.trackLengthValue / 2 - 1, 2, z);
+      post.castShadow = true;
+      this.scene.add(post);
+    }
+
+    // Lighting
+    const hemi = new THREE.HemisphereLight(0xbfe3ff, 0x3f7a2f, 0.9);
+    this.scene.add(hemi);
+    const sun = new THREE.DirectionalLight(0xfff2d9, 1.6);
+    sun.position.set(-30, 50, 25);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    const span = trackLength + 40;
+    sun.shadow.camera.left = -span / 2;
+    sun.shadow.camera.right = span / 2;
+    sun.shadow.camera.top = span / 2;
+    sun.shadow.camera.bottom = -span / 2;
+    this.scene.add(sun);
+  }
+
+  private ensureTortoiseMeshes(participants: readonly Participant[]): void {
+    const seen = new Set<string>();
+    const laneCount = Math.max(participants.length, 1);
+    participants.forEach((participant, index) => {
+      seen.add(participant.id);
+      // Re-derive the lane every sync so rosters that grow/shrink never
+      // leave cubes stacked in one lane.
+      const laneZ = (index - (laneCount - 1) / 2) * LANE_WIDTH;
+      if (!this.tortoises.has(participant.id)) {
+        const geometry = new THREE.BoxGeometry(
+          TORTOISE_SIZE,
+          TORTOISE_HEIGHT,
+          TORTOISE_SIZE * 0.8,
+        );
+        const material = new THREE.MeshLambertMaterial({
+          color: TORTOISE_PALETTE[index % TORTOISE_PALETTE.length],
+        });
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.position.set(this.distanceToX(0), TORTOISE_HEIGHT / 2, laneZ);
+        mesh.castShadow = true;
+        this.scene.add(mesh);
+        this.tortoises.set(participant.id, {
+          mesh,
+          renderedDistance: 0,
+          targetDistance: 0,
+        });
+      }
+      const visual = this.tortoises.get(participant.id);
+      if (visual) visual.mesh.position.z = laneZ;
+    });
+    // Remove meshes for participants no longer racing
+    for (const [id, visual] of this.tortoises) {
+      if (!seen.has(id)) {
+        this.scene.remove(visual.mesh);
+        visual.mesh.geometry.dispose();
+        visual.mesh.material.dispose();
+        this.tortoises.delete(id);
+      }
+    }
+  }
+
+  private frame(): void {
+    const now = performance.now();
+    const deltaSeconds = Math.min((now - this.lastFrameTime) / 1000, 0.1);
+    this.lastFrameTime = now;
+    this.applyKeyboardOrbit(deltaSeconds);
+
+    // Exponential smoothing toward targets keeps motion fluid between ticks
+    // without allocating per frame.
+    const alpha = 0.12;
+    for (const visual of this.tortoises.values()) {
+      visual.renderedDistance +=
+        (visual.targetDistance - visual.renderedDistance) * alpha;
+      if (Math.abs(visual.targetDistance - visual.renderedDistance) < 0.001) {
+        visual.renderedDistance = visual.targetDistance;
+      }
+      visual.mesh.position.x = this.distanceToX(visual.renderedDistance);
+      // Little hop while moving
+      const speed = Math.abs(visual.targetDistance - visual.renderedDistance);
+      visual.mesh.position.y =
+        TORTOISE_HEIGHT / 2 + (speed > 0.01 ? Math.sin(performance.now() / 60) * 0.05 : 0);
+    }
+    this.controls.update();
+    this.renderer.render(this.scene, this.camera);
+  }
+}
