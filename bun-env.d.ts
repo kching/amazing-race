@@ -8,6 +8,14 @@ declare module "*.svg" {
   export = path;
 }
 
+declare module "*.glb" {
+  /**
+   * A path to the GLB file
+   */
+  const path: `${string}.glb`;
+  export = path;
+}
+
 declare module "*.css" {}
 
 declare module "*.module.css" {

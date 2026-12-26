@@ -4,13 +4,20 @@ import type { RaceController } from "./useRaceController";
 
 export function SetupPanel({ controller }: { controller: RaceController }) {
   const [name, setName] = useState("");
-  const { state, addParticipant, removeParticipant, renameParticipant, start, reset } =
-    controller;
+  const {
+    state,
+    addParticipantsBatch,
+    removeParticipant,
+    renameParticipant,
+    start,
+    reset,
+  } = controller;
   const running = state.phase === "running";
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    addParticipant(name);
+    // Accepts one or many names; "Speedy, Slowpoke , Turbo" all count.
+    addParticipantsBatch(name);
     setName("");
   };
 
@@ -20,7 +27,7 @@ export function SetupPanel({ controller }: { controller: RaceController }) {
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="Tortoise name"
+          placeholder="Tortoise name(s) — comma separated"
           disabled={running}
           maxLength={20}
           className="flex-1 rounded border border-zinc-600 bg-zinc-800 px-3 py-2 text-sm outline-none focus:border-emerald-400 disabled:opacity-50"

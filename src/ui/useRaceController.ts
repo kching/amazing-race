@@ -20,6 +20,8 @@ export interface RaceController {
   state: RaceState;
   trackLength: number;
   addParticipant(name: string): void;
+  /** Parses comma-separated names (each trimmed) and adds them in one batch. */
+  addParticipantsBatch(csvNames: string): void;
   removeParticipant(id: string): void;
   renameParticipant(id: string, name: string): void;
   start(): void;
@@ -102,6 +104,22 @@ export const useRaceController = (): RaceController => {
     [engine, publish],
   );
 
+  const addParticipantsBatch = useCallback(
+    (csvNames: string) => {
+      const names = csvNames
+        .split(",")
+        .map((name) => name.trim())
+        .filter((name) => name.length > 0);
+      if (names.length === 0) return;
+      engine.setParticipants([
+        ...engine.getState().participants,
+        ...names.map(makeParticipant),
+      ]);
+      publish();
+    },
+    [engine, publish],
+  );
+
   const removeParticipant = useCallback(
     (id: string) => {
       engine.setParticipants(
@@ -147,6 +165,7 @@ export const useRaceController = (): RaceController => {
     trackLength: DEFAULT_TRACK_LENGTH,
     addParticipant,
     removeParticipant,
+    addParticipantsBatch,
     renameParticipant,
     start,
     reset,

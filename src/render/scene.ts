@@ -7,6 +7,8 @@
 
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import tortoiseModelUrl from "../assets/tortoise.glb";
 import type { RaceState } from "../sim/engine";
 import type { Participant } from "../sim/engine";
 
@@ -28,13 +30,17 @@ export interface TortoiseViewOptions {
   trackLength: number;
 }
 
-// Tuned for the comically short 4 m track: snug lanes and smallish cubes.
+// Tuned for the comically short 4 m track: snug lanes and smallish racers.
 const LANE_WIDTH = 1.6;
 const TORTOISE_SIZE = 0.5;
 const TORTOISE_HEIGHT = 0.35;
+// Scale factor for the loaded Blender tortoise so it fits inside one lane.
+const MODEL_SCALE = 0.45;
 
 interface TortoiseVisual {
-  mesh: THREE.Mesh<THREE.BoxGeometry, THREE.MeshLambertMaterial>;
+  mesh: THREE.Object3D;
+  /** Resting y for the root (models sit on the ground; cubes float at half height). */
+  baseY: number;
   /** Distance rendered last frame (interpolation source). */
   renderedDistance: number;
   /** Target distance from the latest simulation snapshot. */
@@ -52,6 +58,8 @@ export class TortoiseRaceScene {
   private disposed = false;
   private resizeObserver: ResizeObserver;
   private state: RaceState | null = null;
+  private modelTemplate: THREE.Object3D | null = null;
+  private modelBBox = new THREE.Box3();
   private trackLengthValue: number;
   private scratch = new THREE.Vector3();
   private scratchOffset = new THREE.Vector3();
@@ -89,6 +97,7 @@ export class TortoiseRaceScene {
     this.controls.maxDistance = 120;
 
     this.buildEnvironment();
+    void this.loadTortoiseModel();
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize(container));
     this.resizeObserver.observe(container);
@@ -185,6 +194,10 @@ export class TortoiseRaceScene {
         }
       }
     });
+    if (this.modelTemplate) {
+      this.disposeObject3D(this.modelTemplate);
+      this.modelTemplate = null;
+    }
     this.scene.clear();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
@@ -360,36 +373,127 @@ export class TortoiseRaceScene {
       // leave cubes stacked in one lane.
       const laneZ = (index - (laneCount - 1) / 2) * LANE_WIDTH;
       if (!this.tortoises.has(participant.id)) {
-        const geometry = new THREE.BoxGeometry(
-          TORTOISE_SIZE,
-          TORTOISE_HEIGHT,
-          TORTOISE_SIZE * 0.8,
+        const visual = this.createTortoiseVisual(index);
+        visual.mesh.position.set(
+          this.distanceToX(0),
+          visual.baseY,
+          laneZ,
         );
-        const material = new THREE.MeshLambertMaterial({
-          color: TORTOISE_PALETTE[index % TORTOISE_PALETTE.length],
-        });
-        const mesh = new THREE.Mesh(geometry, material);
-        mesh.position.set(this.distanceToX(0), TORTOISE_HEIGHT / 2, laneZ);
-        mesh.castShadow = true;
-        this.scene.add(mesh);
-        this.tortoises.set(participant.id, {
-          mesh,
-          renderedDistance: 0,
-          targetDistance: 0,
-        });
+        this.scene.add(visual.mesh);
+        this.tortoises.set(participant.id, visual);
       }
       const visual = this.tortoises.get(participant.id);
       if (visual) visual.mesh.position.z = laneZ;
     });
-    // Remove meshes for participants no longer racing
+    // Remove visuals for participants no longer racing
     for (const [id, visual] of this.tortoises) {
       if (!seen.has(id)) {
         this.scene.remove(visual.mesh);
-        visual.mesh.geometry.dispose();
-        visual.mesh.material.dispose();
+        this.disposeObject3D(visual.mesh);
         this.tortoises.delete(id);
       }
     }
+  }
+
+  /**
+   * Builds one tortoise root from the loaded Blender model when available
+   * (tinted per palette slot), falling back to a placeholder cube until the
+   * GLB finishes loading.
+   */
+  private createTortoiseVisual(index: number): TortoiseVisual {
+    const color = TORTOISE_PALETTE[index % TORTOISE_PALETTE.length] ?? 0xe74c3c;
+    if (this.modelTemplate) {
+      const root = this.modelTemplate.clone(true);
+      // Tint every mesh with its own material so per-tortoise colors work.
+      root.traverse((object) => {
+        if (object instanceof THREE.Mesh) {
+          // Own geometry copy so removing a single racer never disposes
+          // buffers shared with the template or other tortoises.
+          object.geometry = object.geometry.clone();
+          object.material = new THREE.MeshLambertMaterial({ color });
+          object.castShadow = true;
+        }
+      });
+      return { mesh: root, baseY: 0, renderedDistance: 0, targetDistance: 0 };
+    }
+    // Placeholder cube (fallback while the model loads)
+    const geometry = new THREE.BoxGeometry(
+      TORTOISE_SIZE,
+      TORTOISE_HEIGHT,
+      TORTOISE_SIZE * 0.8,
+    );
+    const material = new THREE.MeshLambertMaterial({ color });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.castShadow = true;
+    return {
+      mesh,
+      baseY: TORTOISE_HEIGHT / 2,
+      renderedDistance: 0,
+      targetDistance: 0,
+    };
+  }
+
+  /** Loads tortoise.glb once; scales it to lane size and grounds it at y=0. */
+  private loadTortoiseModel(): Promise<void> {
+    return new Promise((resolve) => {
+      new GLTFLoader().load(
+        tortoiseModelUrl,
+        (gltf) => {
+          if (this.disposed) {
+            resolve();
+            return;
+          }
+          const model = gltf.scene;
+          model.updateMatrixWorld(true);
+          this.modelBBox.setFromObject(model);
+          // Scale so the tortoise fits its lane, center it on its origin in
+          // x/z, and rest its feet on the ground plane.
+          const scale = MODEL_SCALE;
+          model.scale.setScalar(scale);
+          const center = this.modelBBox.getCenter(new THREE.Vector3());
+          model.position.set(
+            -center.x * scale,
+            -this.modelBBox.min.y * scale,
+            -center.z * scale,
+          );
+          this.modelTemplate = model;
+          // Rebuild any racers created as placeholder cubes.
+          if (this.state && this.state.participants.length > 0) {
+            this.rebuildAllTortoiseVisuals(this.state.participants);
+          }
+          resolve();
+        },
+        undefined,
+        () => resolve(), // Keep cube placeholders if the model fails to load.
+      );
+    });
+  }
+
+  /** Disposes geometries/materials under an object tree. */
+  private disposeObject3D(root: THREE.Object3D): void {
+    root.traverse((object) => {
+      if (object instanceof THREE.Mesh) {
+        const material = object.material;
+        if (Array.isArray(material)) {
+          for (const m of material) m.dispose();
+        } else {
+          material.dispose();
+        }
+        // Racer geometries are per-instance clones (see createTortoiseVisual),
+        // so disposing them here is always safe.
+        object.geometry.dispose();
+      }
+    });
+  }
+
+  /** Swaps existing visuals for fresh ones built from the loaded template. */
+  private rebuildAllTortoiseVisuals(participants: readonly Participant[]): void {
+    for (const visual of this.tortoises.values()) {
+      this.scene.remove(visual.mesh);
+      this.disposeObject3D(visual.mesh);
+    }
+    this.tortoises.clear();
+    this.ensureTortoiseMeshes(participants);
   }
 
   private frame(): void {
@@ -411,7 +515,7 @@ export class TortoiseRaceScene {
       // Little hop while moving
       const speed = Math.abs(visual.targetDistance - visual.renderedDistance);
       visual.mesh.position.y =
-        TORTOISE_HEIGHT / 2 + (speed > 0.01 ? Math.sin(performance.now() / 60) * 0.05 : 0);
+        visual.baseY + (speed > 0.01 ? Math.sin(performance.now() / 60) * 0.05 : 0);
     }
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
