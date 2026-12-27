@@ -382,7 +382,10 @@ export class TortoiseRaceScene {
         const cell = new THREE.Mesh(geometry, material);
         cell.rotation.x = -Math.PI / 2;
         cell.position.set(
-          this.trackLengthValue / 2 + col * tile - tile / 2,
+          // Near edge of the band sits exactly at the finish line (x = L/2,
+          // i.e. the 5 m mark): winners step onto the checkered flag as they
+          // cross, instead of already standing on it beforehand.
+          this.trackLengthValue / 2 + col * tile + tile / 2,
           0.03,
           -(rows * tile) / 2 + row * tile + tile / 2,
         );
