@@ -44,11 +44,61 @@ interface TortoiseVisual {
   mesh: THREE.Object3D;
   /** Resting y for the root (models sit on the ground; cubes float at half height). */
   baseY: number;
+  /** Billboard name tag hovering above the tortoise. */
+  label: THREE.Sprite;
+  /** Name currently baked into the label texture (for change detection). */
+  labelName: string;
   /** Distance rendered last frame (interpolation source). */
   renderedDistance: number;
   /** Target distance from the latest simulation snapshot. */
   targetDistance: number;
 }
+
+/** World-space height of the name tag above each tortoise's root. */
+const LABEL_HEIGHT = 1.2;
+// Screen-constant sizing: at this camera distance the label renders at its
+// base world scale; farther away it scales up proportionally so the text
+// stays the same apparent size at any orbit angle or zoom level.
+const LABEL_REF_DISTANCE = 20;
+
+/** Builds a camera-facing sprite with the tortoise's name drawn on a canvas. */
+const createNameSprite = (name: string): THREE.Sprite => {
+  const font = "bold 110px system-ui, sans-serif";
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    // Fallback: empty sprite keeps positioning consistent.
+    return new THREE.Sprite(new THREE.SpriteMaterial());
+  }
+  ctx.font = font;
+  const padding = 40;
+  canvas.width = Math.ceil(ctx.measureText(name).width) + padding * 2;
+  canvas.height = 160;
+  // Resizing the canvas resets context state, so re-apply.
+  ctx.font = font;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = 18;
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.75)";
+  ctx.fillStyle = "#ffffff";
+  ctx.strokeText(name, canvas.width / 2, canvas.height / 2);
+  ctx.fillText(name, canvas.width / 2, canvas.height / 2);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const material = new THREE.SpriteMaterial({
+    map: texture,
+    transparent: true,
+    depthWrite: false,
+  });
+  const sprite = new THREE.Sprite(material);
+  const worldHeight = 0.8;
+  const worldWidth = (canvas.width / canvas.height) * worldHeight;
+  sprite.scale.set(worldWidth, worldHeight, 1);
+  // Remember the reference scale so frame() can rescale by camera distance.
+  sprite.userData.baseScale = { width: worldWidth, height: worldHeight };
+  return sprite;
+};
 
 export class TortoiseRaceScene {
   private renderer: THREE.WebGLRenderer;
@@ -382,8 +432,12 @@ export class TortoiseRaceScene {
           visual.baseY,
           laneZ,
         );
+        this.attachNameLabel(visual, participant.name);
         this.scene.add(visual.mesh);
         this.tortoises.set(participant.id, visual);
+      } else {
+        const existing = this.tortoises.get(participant.id);
+        if (existing) this.attachNameLabel(existing, participant.name);
       }
       const visual = this.tortoises.get(participant.id);
       if (visual) visual.mesh.position.z = laneZ;
@@ -425,7 +479,14 @@ export class TortoiseRaceScene {
         }
         object.castShadow = true;
       });
-      return { mesh: root, baseY: 0, renderedDistance: 0, targetDistance: 0 };
+      return {
+        mesh: root,
+        baseY: 0,
+        label: new THREE.Sprite(new THREE.SpriteMaterial()),
+        labelName: "",
+        renderedDistance: 0,
+        targetDistance: 0,
+      };
     }
     // Placeholder cube (fallback while the model loads)
     const geometry = new THREE.BoxGeometry(
@@ -439,6 +500,8 @@ export class TortoiseRaceScene {
     return {
       mesh,
       baseY: TORTOISE_HEIGHT / 2,
+      label: new THREE.Sprite(new THREE.SpriteMaterial()),
+      labelName: "",
       renderedDistance: 0,
       targetDistance: 0,
     };
@@ -480,9 +543,33 @@ export class TortoiseRaceScene {
     });
   }
 
+  /**
+   * Ensures the visual carries an up-to-date name billboard, parenting it to
+   * the tortoise root so it rides along with movement and lane changes.
+   */
+  private attachNameLabel(visual: TortoiseVisual, name: string): void {
+    if (visual.labelName === name && visual.label.parent === visual.mesh) return;
+    if (visual.label.parent) visual.label.parent.remove(visual.label);
+    this.disposeSprite(visual.label);
+    visual.label = createNameSprite(name);
+    visual.labelName = name;
+    visual.label.position.set(0, LABEL_HEIGHT, 0);
+    visual.mesh.add(visual.label);
+  }
+
+  private disposeSprite(sprite: THREE.Sprite): void {
+    const material = sprite.material;
+    material.map?.dispose();
+    material.dispose();
+  }
+
   /** Disposes geometries/materials under an object tree. */
   private disposeObject3D(root: THREE.Object3D): void {
     root.traverse((object) => {
+      if (object instanceof THREE.Sprite) {
+        this.disposeSprite(object);
+        return;
+      }
       if (object instanceof THREE.Mesh) {
         const material = object.material;
         if (Array.isArray(material)) {
@@ -527,6 +614,23 @@ export class TortoiseRaceScene {
       const speed = Math.abs(visual.targetDistance - visual.renderedDistance);
       visual.mesh.position.y =
         visual.baseY + (speed > 0.01 ? Math.sin(performance.now() / 60) * 0.05 : 0);
+
+      // Keep the name tag at a constant apparent size: scale it with the
+      // camera distance so it reads the same at any zoom/orbit angle.
+      const base = visual.label.userData.baseScale as
+        | { width: number; height: number }
+        | undefined;
+      if (base) {
+        this.scratch.copy(visual.mesh.position);
+        this.scratch.y += LABEL_HEIGHT;
+        const distance = this.camera.position.distanceTo(this.scratch);
+        const factor = distance / LABEL_REF_DISTANCE;
+        visual.label.scale.set(
+          base.width * factor,
+          base.height * factor,
+          1,
+        );
+      }
     }
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
