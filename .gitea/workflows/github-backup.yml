@@ -1,0 +1,38 @@
+name: Sync GitHub backup
+
+on:
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Load backup repository
+        id: vars
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          repository="$(awk -F: '$1 == "github_backup_repository" { gsub(/^[[:space:]]*"|"[[:space:]]*$/, "", $2); print $2; exit }' .gitea/vars.yml)"
+          if [[ -z "$repository" ]]; then
+            echo "Set github_backup_repository in .gitea/vars.yml to OWNER/REPOSITORY" >&2
+            exit 1
+          fi
+          if [[ ! "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "github_backup_repository must use OWNER/REPOSITORY format" >&2
+            exit 1
+          fi
+
+          echo "repository=$repository" >> "$GITHUB_OUTPUT"
+
+      - name: Push main to GitHub backup
+        uses: https://git.local.curiouscoding.dev/kching/gitea-actions/.gitea/actions/bun/github-backup@main
+        with:
+          repository: ${{ steps.vars.outputs.repository }}
+          token: ${{ secrets.ACCESS_TOKEN_GITHUB }}
