@@ -27,9 +27,8 @@ export function SetupPanel({ controller }: { controller: RaceController }) {
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="Tortoise name(s) — comma separated"
+          placeholder="Enter participants"
           disabled={running}
-          maxLength={20}
           className="flex-1 rounded border border-zinc-600 bg-zinc-800 px-3 py-2 text-sm outline-none focus:border-emerald-400 disabled:opacity-50"
         />
         <button
@@ -56,7 +55,6 @@ export function SetupPanel({ controller }: { controller: RaceController }) {
               value={participant.name}
               onChange={(e) => renameParticipant(participant.id, e.target.value)}
               disabled={running}
-              maxLength={20}
               className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-800/60 px-2 py-1 text-sm outline-none focus:border-emerald-400 disabled:opacity-60"
             />
             <button

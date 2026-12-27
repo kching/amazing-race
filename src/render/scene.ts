@@ -36,6 +36,9 @@ const TORTOISE_SIZE = 0.5;
 const TORTOISE_HEIGHT = 0.35;
 // Scale factor for the loaded Blender tortoise so it fits inside one lane.
 const MODEL_SCALE = 0.45;
+// Name of the Blender object holding the carapace; only this mesh gets the
+// per-racer palette tint. The body keeps its authored texture material.
+const SHELL_MESH_NAME = "shell";
 
 interface TortoiseVisual {
   mesh: THREE.Object3D;
@@ -404,15 +407,23 @@ export class TortoiseRaceScene {
     const color = TORTOISE_PALETTE[index % TORTOISE_PALETTE.length] ?? 0xe74c3c;
     if (this.modelTemplate) {
       const root = this.modelTemplate.clone(true);
-      // Tint every mesh with its own material so per-tortoise colors work.
       root.traverse((object) => {
-        if (object instanceof THREE.Mesh) {
-          // Own geometry copy so removing a single racer never disposes
-          // buffers shared with the template or other tortoises.
-          object.geometry = object.geometry.clone();
+        if (!(object instanceof THREE.Mesh)) return;
+        // Own geometry copy so removing a single racer never disposes
+        // buffers shared with the template or other tortoises.
+        object.geometry = object.geometry.clone();
+        if (object.name === SHELL_MESH_NAME) {
+          // Per-racer shell tint (solid color, no texture).
           object.material = new THREE.MeshLambertMaterial({ color });
-          object.castShadow = true;
+        } else {
+          // Body keeps the authored textured look, but each racer needs its
+          // own material instance so disposal stays per-racer.
+          const source = object.material;
+          object.material = Array.isArray(source)
+            ? source.map((m) => m.clone())
+            : source.clone();
         }
+        object.castShadow = true;
       });
       return { mesh: root, baseY: 0, renderedDistance: 0, targetDistance: 0 };
     }
