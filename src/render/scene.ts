@@ -9,6 +9,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import tortoiseModelUrl from "../assets/tortoise.glb";
+import { ConfettiFountain } from "./confetti";
 import type { RaceState } from "../sim/engine";
 import type { Participant } from "../sim/engine";
 
@@ -24,6 +25,16 @@ export const TORTOISE_PALETTE = [
   0xe74c3c, 0x3498db, 0x2ecc71, 0xf1c40f, 0x9b59b6, 0xe67e22, 0x1abc9c,
   0xfd79a8,
 ] as const;
+
+// Winner celebration window: confetti streams while the camera sweeps a
+// full half-circle around the winner tortoise, dollying in close before
+// control returns to the player.
+const CELEBRATION_SECONDS = 4;
+const CELEBRATION_ORBIT_SPEED = Math.PI / CELEBRATION_SECONDS; // rad/s -> 180°
+// Closest comfortable vantage for a single tortoise (~0.5 units wide).
+const CELEBRATION_ZOOM_RADIUS = 3.2;
+// Rate at which the celebration dolly closes the gap (exponential, 1/s).
+const CELEBRATION_ZOOM_RATE = 1.6;
 
 export interface TortoiseViewOptions {
   container: HTMLElement;
@@ -119,6 +130,14 @@ export class TortoiseRaceScene {
   private scratchSpherical = new THREE.Spherical();
   private pressedKeys = new Set<string>();
   private lastFrameTime = performance.now();
+  /** Active winner-celebration fountain (at most one at a time). */
+  private confetti: ConfettiFountain | null = null;
+  /** Winner id already celebrated, so repeated syncs don't re-trigger. */
+  private celebratedWinnerId: string | null = null;
+  /** performance.now() timestamp until which the celebration sweep runs. */
+  private celebrationEndsAt = 0;
+  /** Camera distance the celebration dolly eases toward. */
+  private celebrationZoomRadius = 0;
   private handleKeyDown = (event: KeyboardEvent): void => this.setKey(event, true);
   private handleKeyUp = (event: KeyboardEvent): void => this.setKey(event, false);
   private handleBlur = (): void => this.pressedKeys.clear();
@@ -146,7 +165,7 @@ export class TortoiseRaceScene {
     // Pure orbital rig: drag rotates around the target, wheel zooms.
     // No panning — the pivot stays on the track so the camera always orbits it.
     this.controls.enablePan = false;
-    this.controls.minDistance = 4;
+    this.controls.minDistance = 0;
     this.controls.maxDistance = 120;
 
     this.buildEnvironment();
@@ -179,6 +198,75 @@ export class TortoiseRaceScene {
       if (!visual) continue;
       visual.targetDistance = state.distances.get(participant.id) ?? 0;
     }
+    this.updateCelebration(state);
+  }
+
+  /**
+   * Fires the winner celebration: a confetti fountain above the winner plus
+   * a slow camera sweep around it, both running for CELEBRATION_SECONDS.
+   * Cleared on reset/rebuild.
+   */
+  private updateCelebration(state: RaceState): void {
+    if (state.phase === "finished" && state.winnerId) {
+      if (this.celebratedWinnerId === state.winnerId) return;
+      this.celebratedWinnerId = state.winnerId;
+      const visual = this.tortoises.get(state.winnerId);
+      const distance =
+        visual?.targetDistance ?? this.state?.distances.get(state.winnerId) ?? 0;
+      const z = visual?.mesh.position.z ?? 0;
+      const x = this.distanceToX(Math.min(distance, this.trackLengthValue));
+      // Aim the orbit pivot at the winner so the sweep circles the tortoise.
+      this.controls.target.set(x, TORTOISE_HEIGHT / 2, z);
+      // Drop any straggler from an earlier win, then start fresh emission.
+      this.clearConfetti();
+      this.scratch.set(x, TORTOISE_HEIGHT + 1.2, z);
+      this.confetti = new ConfettiFountain(this.scratch);
+      this.scene.add(this.confetti.object);
+      this.celebrationEndsAt = performance.now() + CELEBRATION_SECONDS * 1000;
+      // Dolly target: never farther than the close-up radius, never closer
+      // than it either (if the player is already tight on the tortoise we
+      // leave their framing alone instead of zooming out).
+      const currentRadius = this.camera.position.distanceTo(
+        this.controls.target,
+      );
+      this.celebrationZoomRadius = Math.min(currentRadius, CELEBRATION_ZOOM_RADIUS);
+      return;
+    }
+    this.celebratedWinnerId = null;
+    this.celebrationEndsAt = 0;
+    this.celebrationZoomRadius = 0;
+    this.clearConfetti();
+  }
+
+  private clearConfetti(): void {
+    if (!this.confetti) return;
+    this.scene.remove(this.confetti.object);
+    this.confetti.dispose();
+    this.confetti = null;
+  }
+
+  /**
+   * Orbital sweep plus dolly-in around controls.target during the
+   * celebration: a full half-circle over CELEBRATION_SECONDS while easing
+   * the camera toward the close-up radius.
+   */
+  private applyCelebrationOrbit(deltaSeconds: number): void {
+    this.scratchOffset.copy(this.camera.position).sub(this.controls.target);
+    this.scratchSpherical.setFromVector3(this.scratchOffset);
+    this.scratchSpherical.theta += CELEBRATION_ORBIT_SPEED * deltaSeconds;
+    if (this.celebrationZoomRadius > 0) {
+      const zoomAlpha = 1 - Math.exp(-CELEBRATION_ZOOM_RATE * deltaSeconds);
+      this.scratchSpherical.radius +=
+        (this.celebrationZoomRadius - this.scratchSpherical.radius) * zoomAlpha;
+    }
+    this.scratchSpherical.phi = THREE.MathUtils.clamp(
+      this.scratchSpherical.phi,
+      0.1,
+      Math.PI / 2 - 0.05,
+    );
+    this.scratchOffset.setFromSpherical(this.scratchSpherical);
+    this.camera.position.copy(this.controls.target).add(this.scratchOffset);
+    this.camera.lookAt(this.controls.target);
   }
 
   focusOnWinner(): void {
@@ -232,6 +320,7 @@ export class TortoiseRaceScene {
     window.removeEventListener("keyup", this.handleKeyUp);
     window.removeEventListener("blur", this.handleBlur);
     this.controls.dispose();
+    this.clearConfetti();
 
     for (const disposable of this.disposables) disposable.dispose();
     this.disposables = [];
@@ -602,6 +691,23 @@ export class TortoiseRaceScene {
     const deltaSeconds = Math.min((now - this.lastFrameTime) / 1000, 0.1);
     this.lastFrameTime = now;
     this.applyKeyboardOrbit(deltaSeconds);
+
+    // Celebration: sweep the camera around the winner and keep confetti
+    // streaming for the full window; afterwards stop emitting and let the
+    // remaining particles fall away naturally.
+    if (this.celebrationEndsAt !== 0) {
+      if (now < this.celebrationEndsAt) {
+        this.applyCelebrationOrbit(deltaSeconds);
+      } else {
+        this.celebrationEndsAt = 0;
+        if (this.confetti) this.confetti.emitting = false;
+      }
+    }
+
+    if (this.confetti) {
+      this.confetti.update(deltaSeconds);
+      if (this.confetti.done) this.clearConfetti();
+    }
 
     // Exponential smoothing toward targets keeps motion fluid between ticks
     // without allocating per frame.

@@ -10,8 +10,8 @@ export function WinnerBanner({ controller }: { controller: RaceController }) {
     <div className="pointer-events-none fixed inset-x-0 top-6 z-20 flex justify-center">
       <div className="pointer-events-auto flex items-center gap-4 rounded-xl border border-amber-400/50 bg-zinc-900/90 px-6 py-4 shadow-2xl backdrop-blur">
         <div>
-          <p className="text-xs uppercase tracking-widest text-amber-300">Winner</p>
-          <p className="text-2xl font-bold">{winner.name} 🐢🏁</p>
+          <p className="text-xs uppercase tracking-widest text-amber-300">Winner 🏁</p>
+          <p className="text-2xl font-bold">{winner.name} </p>
         </div>
         <button
           onClick={reset}
