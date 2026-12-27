@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CAMERA_RESET_TWEEN_SECONDS } from "../render/scene";
 import {
   DEFAULT_MAX_STEP_DISTANCE,
   DEFAULT_TRACK_LENGTH,
@@ -48,6 +49,8 @@ export const useRaceController = (): RaceController => {
   const rafRef = useRef<number | null>(null);
   const lastTimeRef = useRef(0);
   const accumulatorRef = useRef(0);
+  /** Pending auto-start while the camera glides back for a rematch. */
+  const pendingStartTimerRef = useRef<number | null>(null);
 
   const publish = useCallback(() => {
     setState({ ...engine.getState() });
@@ -92,7 +95,15 @@ export const useRaceController = (): RaceController => {
     [engine, publish],
   );
 
-  useEffect(() => stopLoop, [stopLoop]);
+  useEffect(() => {
+    return () => {
+      stopLoop();
+      if (pendingStartTimerRef.current !== null) {
+        clearTimeout(pendingStartTimerRef.current);
+        pendingStartTimerRef.current = null;
+      }
+    };
+  }, [stopLoop]);
 
   const addParticipant = useCallback(
     (name: string) => {
@@ -145,16 +156,43 @@ export const useRaceController = (): RaceController => {
   );
 
   const start = useCallback(() => {
-    engine.start();
-    accumulatorRef.current = 0;
-    lastTimeRef.current = performance.now();
-    publish();
-    if (rafRef.current === null) {
-      rafRef.current = requestAnimationFrame(loop);
+    // Ignore clicks while a delayed rematch start is still gliding in.
+    if (pendingStartTimerRef.current !== null) return;
+    // A rematch after a finished race first needs the camera to glide back
+    // from the winner close-up; reset into setup, then launch once the
+    // re-frame tween has had its full duration.
+    const isRematch = engine.getState().phase === "finished";
+    if (!isRematch) {
+      engine.start();
+      accumulatorRef.current = 0;
+      lastTimeRef.current = performance.now();
+      publish();
+      if (rafRef.current === null) {
+        rafRef.current = requestAnimationFrame(loop);
+      }
+      return;
     }
+    engine.reset();
+    publish();
+    pendingStartTimerRef.current = window.setTimeout(() => {
+      pendingStartTimerRef.current = null;
+      engine.start();
+      accumulatorRef.current = 0;
+      lastTimeRef.current = performance.now();
+      publish();
+      if (rafRef.current === null) {
+        rafRef.current = requestAnimationFrame(loop);
+      }
+    }, CAMERA_RESET_TWEEN_SECONDS * 1000);
   }, [engine, loop, publish]);
 
   const reset = useCallback(() => {
+    // Cancel any in-flight delayed start so it can't fire after a manual
+    // reset.
+    if (pendingStartTimerRef.current !== null) {
+      clearTimeout(pendingStartTimerRef.current);
+      pendingStartTimerRef.current = null;
+    }
     stopLoop();
     engine.reset();
     publish();

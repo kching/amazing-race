@@ -33,8 +33,19 @@ const CELEBRATION_SECONDS = 4;
 const CELEBRATION_ORBIT_SPEED = Math.PI / CELEBRATION_SECONDS; // rad/s -> 180°
 // Closest comfortable vantage for a single tortoise (~0.5 units wide).
 const CELEBRATION_ZOOM_RADIUS = 3.2;
-// Rate at which the celebration dolly closes the gap (exponential, 1/s).
-const CELEBRATION_ZOOM_RATE = 1.6;
+// Eased duration of the celebration dolly-in toward that radius.
+const CELEBRATION_ZOOM_SECONDS = 1.8;
+// Eased duration for the orbit pivot to glide onto the winner so retargeting
+// never snaps the view.
+const CELEBRATION_PIVOT_SECONDS = 1.2;
+// Duration of the eased camera re-frame when a fresh race starts or the
+// roster changes; user input cancels it immediately. Exported so the race
+// controller can defer starting until the glide finishes.
+export const CAMERA_RESET_TWEEN_SECONDS = 4;
+
+/** Soft S-curve shared by every camera tween: no abrupt start or stop. */
+const easeInOutCubic = (t: number): number =>
+  t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 
 export interface TortoiseViewOptions {
   container: HTMLElement;
@@ -138,9 +149,26 @@ export class TortoiseRaceScene {
   private celebrationEndsAt = 0;
   /** Camera distance the celebration dolly eases toward. */
   private celebrationZoomRadius = 0;
+  /** Dolly endpoints + clocks (no per-frame allocation). */
+  private celebrationZoomStartRadius = 0;
+  private celebrationZoomElapsed = 0;
+  private readonly celebrationPivotFrom = new THREE.Vector3();
+  private readonly celebrationPivotTo = new THREE.Vector3();
+  private celebrationPivotElapsed = 0;
+  /** Eased track re-frame (camera position + orbit target), no allocations. */
+  private cameraTweenActive = false;
+  private tweenElapsed = 0;
+  private readonly tweenFromPosition = new THREE.Vector3();
+  private readonly tweenToPosition = new THREE.Vector3();
+  private readonly tweenFromTarget = new THREE.Vector3();
+  private readonly tweenToTarget = new THREE.Vector3();
   private handleKeyDown = (event: KeyboardEvent): void => this.setKey(event, true);
   private handleKeyUp = (event: KeyboardEvent): void => this.setKey(event, false);
   private handleBlur = (): void => this.pressedKeys.clear();
+  /** Any manual orbit/zoom interaction cancels an in-flight camera tween. */
+  private handleCameraInteraction = (): void => {
+    this.cameraTweenActive = false;
+  };
 
   constructor(options: TortoiseViewOptions) {
     const { container, trackLength } = options;
@@ -180,6 +208,7 @@ export class TortoiseRaceScene {
     window.addEventListener("keydown", this.handleKeyDown);
     window.addEventListener("keyup", this.handleKeyUp);
     window.addEventListener("blur", this.handleBlur);
+    this.controls.addEventListener("start", this.handleCameraInteraction);
 
     const loop = (): void => {
       if (this.disposed) return;
@@ -191,6 +220,29 @@ export class TortoiseRaceScene {
 
   /** Push the latest race snapshot; meshes interpolate toward targets next frames. */
   syncState(state: RaceState): void {
+    // A new race begins either by falling back to setup ("New race" /
+    // reset) or by restarting straight from finished (the panel's
+    // "Race again" button calls start() without a reset): re-frame in both
+    // cases so the zoomed-in winner close-up never carries over.
+    const startingFreshRace =
+      this.state !== null &&
+      ((this.state.phase !== "setup" && state.phase === "setup") ||
+        (this.state.phase === "finished" && state.phase === "running"));
+    // Adding/removing racers re-lays the lanes too, so re-frame the track
+    // whenever the participant id set changes (renames keep ids stable).
+    const previousRoster = this.state?.participants;
+    let rosterChanged = false;
+    if (previousRoster && previousRoster.length !== state.participants.length) {
+      rosterChanged = true;
+    } else if (previousRoster) {
+      for (let i = 0; i < state.participants.length; i += 1) {
+        if (state.participants[i]?.id !== previousRoster[i]?.id) {
+          rosterChanged = true;
+          break;
+        }
+      }
+    }
+    if (startingFreshRace || rosterChanged) this.beginCameraReset();
     this.state = state;
     this.ensureTortoiseMeshes(state.participants);
     for (const participant of state.participants) {
@@ -215,21 +267,28 @@ export class TortoiseRaceScene {
         visual?.targetDistance ?? this.state?.distances.get(state.winnerId) ?? 0;
       const z = visual?.mesh.position.z ?? 0;
       const x = this.distanceToX(Math.min(distance, this.trackLengthValue));
-      // Aim the orbit pivot at the winner so the sweep circles the tortoise.
-      this.controls.target.set(x, TORTOISE_HEIGHT / 2, z);
+      // Glide the orbit pivot onto the winner instead of snapping the view.
+      this.celebrationPivotFrom.copy(this.controls.target);
+      this.celebrationPivotTo.set(x, TORTOISE_HEIGHT / 2, z);
+      this.celebrationPivotElapsed = 0;
       // Drop any straggler from an earlier win, then start fresh emission.
+      // The celebration owns the camera now; abandon any pending re-frame.
+      this.cameraTweenActive = false;
       this.clearConfetti();
       this.scratch.set(x, TORTOISE_HEIGHT + 1.2, z);
       this.confetti = new ConfettiFountain(this.scratch);
       this.scene.add(this.confetti.object);
       this.celebrationEndsAt = performance.now() + CELEBRATION_SECONDS * 1000;
-      // Dolly target: never farther than the close-up radius, never closer
-      // than it either (if the player is already tight on the tortoise we
-      // leave their framing alone instead of zooming out).
+      // Dolly-in target: never farther than the close-up radius, never
+      // closer either (if the player is already tight on the tortoise we
+      // leave their framing alone instead of zooming out). Both ends are
+      // interpolated with easing over CELEBRATION_ZOOM_SECONDS.
       const currentRadius = this.camera.position.distanceTo(
         this.controls.target,
       );
+      this.celebrationZoomStartRadius = currentRadius;
       this.celebrationZoomRadius = Math.min(currentRadius, CELEBRATION_ZOOM_RADIUS);
+      this.celebrationZoomElapsed = 0;
       return;
     }
     this.celebratedWinnerId = null;
@@ -247,18 +306,37 @@ export class TortoiseRaceScene {
 
   /**
    * Orbital sweep plus dolly-in around controls.target during the
-   * celebration: a full half-circle over CELEBRATION_SECONDS while easing
-   * the camera toward the close-up radius.
+   * celebration. The pivot glides onto the winner and the radius eases
+   * toward the close-up vantage, both via easeInOutCubic so nothing jars.
    */
   private applyCelebrationOrbit(deltaSeconds: number): void {
+    // Ease the orbit pivot from wherever it was onto the winner's lane.
+    this.celebrationPivotElapsed += deltaSeconds;
+    const pivotT = Math.min(
+      this.celebrationPivotElapsed / CELEBRATION_PIVOT_SECONDS,
+      1,
+    );
+    this.controls.target.lerpVectors(
+      this.celebrationPivotFrom,
+      this.celebrationPivotTo,
+      easeInOutCubic(pivotT),
+    );
+
     this.scratchOffset.copy(this.camera.position).sub(this.controls.target);
     this.scratchSpherical.setFromVector3(this.scratchOffset);
     this.scratchSpherical.theta += CELEBRATION_ORBIT_SPEED * deltaSeconds;
-    if (this.celebrationZoomRadius > 0) {
-      const zoomAlpha = 1 - Math.exp(-CELEBRATION_ZOOM_RATE * deltaSeconds);
-      this.scratchSpherical.radius +=
-        (this.celebrationZoomRadius - this.scratchSpherical.radius) * zoomAlpha;
-    }
+    // Eased dolly-in between captured endpoints (constant-speed arc length
+    // would feel mechanical; easeInOutCubic matches the other tweens).
+    this.celebrationZoomElapsed += deltaSeconds;
+    const zoomT = Math.min(
+      this.celebrationZoomElapsed / CELEBRATION_ZOOM_SECONDS,
+      1,
+    );
+    this.scratchSpherical.radius = THREE.MathUtils.lerp(
+      this.celebrationZoomStartRadius,
+      this.celebrationZoomRadius,
+      easeInOutCubic(zoomT),
+    );
     this.scratchSpherical.phi = THREE.MathUtils.clamp(
       this.scratchSpherical.phi,
       0.1,
@@ -283,6 +361,40 @@ export class TortoiseRaceScene {
   }
 
   resetCamera(): void {
+    this.computeTrackFramePosition(this.camera.position);
+    this.controls.target.set(0, 1, 0);
+    this.controls.update();
+  }
+
+  /**
+   * Starts an eased glide from the current pose to the track-framing pose.
+   * Used for fresh races / roster changes so the camera never jumps.
+   */
+  private beginCameraReset(): void {
+    this.tweenFromPosition.copy(this.camera.position);
+    this.tweenFromTarget.copy(this.controls.target);
+    this.computeTrackFramePosition(this.tweenToPosition);
+    this.tweenToTarget.set(0, 1, 0);
+    this.tweenElapsed = 0;
+    this.cameraTweenActive = true;
+  }
+
+  /** Advances the easeOutCubic camera tween; flips off when complete. */
+  private advanceCameraTween(deltaSeconds: number): void {
+    this.tweenElapsed += deltaSeconds;
+    const t = Math.min(this.tweenElapsed / CAMERA_RESET_TWEEN_SECONDS, 1);
+    const eased = easeInOutCubic(t);
+    this.camera.position.lerpVectors(
+      this.tweenFromPosition,
+      this.tweenToPosition,
+      eased,
+    );
+    this.controls.target.lerpVectors(this.tweenFromTarget, this.tweenToTarget, eased);
+    if (t >= 1) this.cameraTweenActive = false;
+  }
+
+  /** Destination pose that frames the entire track from the elevated side. */
+  private computeTrackFramePosition(out: THREE.Vector3): void {
     // Frame the entire track: fit a bounding sphere around the course into
     // whichever field of view is tighter (vertical or horizontal).
     const halfTrack = this.trackLengthValue / 2;
@@ -302,13 +414,11 @@ export class TortoiseRaceScene {
 
     // Elevated ~35° looking at the track center from the side.
     const elevation = THREE.MathUtils.degToRad(35);
-    this.camera.position.set(
+    out.set(
       0,
       Math.sin(elevation) * distance + 1,
       Math.cos(elevation) * distance,
     );
-    this.controls.target.set(0, 1, 0);
-    this.controls.update();
   }
 
   dispose(): void {
@@ -319,6 +429,7 @@ export class TortoiseRaceScene {
     window.removeEventListener("keydown", this.handleKeyDown);
     window.removeEventListener("keyup", this.handleKeyUp);
     window.removeEventListener("blur", this.handleBlur);
+    this.controls.removeEventListener("start", this.handleCameraInteraction);
     this.controls.dispose();
     this.clearConfetti();
 
@@ -690,7 +801,12 @@ export class TortoiseRaceScene {
     const now = performance.now();
     const deltaSeconds = Math.min((now - this.lastFrameTime) / 1000, 0.1);
     this.lastFrameTime = now;
-    this.applyKeyboardOrbit(deltaSeconds);
+    if (this.cameraTweenActive) {
+      // Re-frame glide owns the camera; skip keyboard orbit until done.
+      this.advanceCameraTween(deltaSeconds);
+    } else {
+      this.applyKeyboardOrbit(deltaSeconds);
+    }
 
     // Celebration: sweep the camera around the winner and keep confetti
     // streaming for the full window; afterwards stop emitting and let the
