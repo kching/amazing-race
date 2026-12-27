@@ -21,7 +21,7 @@ export interface RaceController {
   state: RaceState;
   trackLength: number;
   addParticipant(name: string): void;
-  /** Parses comma-separated names (each trimmed) and adds them in one batch. */
+  /** Parses comma- and/or newline-separated names (trimmed) in one batch. */
   addParticipantsBatch(csvNames: string): void;
   removeParticipant(id: string): void;
   renameParticipant(id: string, name: string): void;
@@ -116,9 +116,10 @@ export const useRaceController = (): RaceController => {
   );
 
   const addParticipantsBatch = useCallback(
-    (csvNames: string) => {
-      const names = csvNames
-        .split(",")
+    (rawNames: string) => {
+      // Commas keep the quick inline syntax; newlines support pasted blocks.
+      const names = rawNames
+        .split(/[,\n\r]/)
         .map((name) => name.trim())
         .filter((name) => name.length > 0);
       if (names.length === 0) return;

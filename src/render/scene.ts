@@ -410,7 +410,9 @@ export class TortoiseRaceScene {
           Math.max(this.camera.aspect, Number.EPSILON),
       );
     const minFov = Math.min(vFov, hFov);
-    const distance = (radius / Math.sin(minFov / 2)) * 1.1; // 10% breathing room
+    // Slightly tighter than the bounding-sphere fit so the track fills more
+    // of the frame while its corners stay comfortably inside the view.
+    const distance = (radius / Math.sin(minFov / 2)) * 0.85;
 
     // Elevated ~35° looking at the track center from the side.
     const elevation = THREE.MathUtils.degToRad(35);

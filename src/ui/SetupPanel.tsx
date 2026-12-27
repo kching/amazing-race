@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useState, type ClipboardEvent, type FormEvent } from "react";
 import { TORTOISE_PALETTE } from "../render/scene";
 import type { RaceController } from "./useRaceController";
 
@@ -21,12 +21,22 @@ export function SetupPanel({ controller }: { controller: RaceController }) {
     setName("");
   };
 
+  const handlePaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    const pasted = event.clipboardData.getData("text");
+    // A single-line input would silently drop newlines, so multiline pastes
+    // bypass the field entirely and go straight to the batch parser.
+    if (!pasted.includes("\n") && !pasted.includes("\r")) return;
+    event.preventDefault();
+    addParticipantsBatch(pasted);
+  };
+
   return (
     <div className="flex flex-col gap-4">
       <form onSubmit={submit} className="flex gap-2">
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
+          onPaste={handlePaste}
           placeholder="Enter participants"
           disabled={running}
           className="flex-1 rounded border border-zinc-600 bg-zinc-800 px-3 py-2 text-sm outline-none focus:border-emerald-400 disabled:opacity-50"
