@@ -34,6 +34,7 @@ export function SetupPanel({ controller }: { controller: RaceController }) {
     <div className="flex flex-col gap-4">
       <form onSubmit={submit} className="flex gap-2">
         <input
+          type="text"
           value={name}
           onChange={(e) => setName(e.target.value)}
           onPaste={handlePaste}
@@ -62,6 +63,7 @@ export function SetupPanel({ controller }: { controller: RaceController }) {
               }}
             />
             <input
+              type="text"
               value={participant.name}
               onChange={(e) => renameParticipant(participant.id, e.target.value)}
               disabled={running}
