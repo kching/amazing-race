@@ -29,8 +29,8 @@ export const TORTOISE_PALETTE = [
 // Winner celebration window: confetti streams while the camera sweeps a
 // full half-circle around the winner tortoise, dollying in close before
 // control returns to the player.
-const CELEBRATION_SECONDS = 4;
-const CELEBRATION_ORBIT_SPEED = Math.PI / CELEBRATION_SECONDS; // rad/s -> 180°
+const CELEBRATION_SECONDS = 6;
+const CELEBRATION_ORBIT_SPEED = 2 * Math.PI / CELEBRATION_SECONDS; // rad/s -> 180°
 // Closest comfortable vantage for a single tortoise (~0.5 units wide).
 const CELEBRATION_ZOOM_RADIUS = 3.2;
 // Eased duration of the celebration dolly-in toward that radius.
@@ -41,7 +41,7 @@ const CELEBRATION_PIVOT_SECONDS = 1.2;
 // Duration of the eased camera re-frame when a fresh race starts or the
 // roster changes; user input cancels it immediately. Exported so the race
 // controller can defer starting until the glide finishes.
-export const CAMERA_RESET_TWEEN_SECONDS = 4;
+export const CAMERA_RESET_TWEEN_SECONDS = 6;
 
 /** Soft S-curve shared by every camera tween: no abrupt start or stop. */
 const easeInOutCubic = (t: number): number =>
